@@ -421,6 +421,11 @@ task downloadBootstraps() {
     // @}
 }
 
+// termux-bootstrap-zip.S embeds the archives before Java compilation on a clean release build.
+tasks.matching { it.name.startsWith('buildNdkBuild') }.configureEach {
+    dependsOn 'downloadBootstraps'
+}
+
 afterEvaluate {
     android.applicationVariants.all { variant ->
         variant.javaCompileProvider.get().dependsOn(downloadBootstraps)
