@@ -221,6 +221,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     /** Process action to stop service. */
     private void actionStopService() {
         mWantsToStop = true;
+        // stopSelf() alone cannot release the activity's BIND_AUTO_CREATE binding.
+        if (mTermuxTerminalSessionActivityClient != null)
+            mTermuxTerminalSessionActivityClient.onServiceStopRequested();
         killAllTermuxExecutionCommands();
         requestStopService();
     }

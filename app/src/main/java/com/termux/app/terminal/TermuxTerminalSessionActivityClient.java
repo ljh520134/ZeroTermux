@@ -70,8 +70,7 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
      */
     public void onStart() {
         // The service has connected, but data may have changed since we were last in the foreground.
-        // Get the session stored in shared preferences stored by {@link #onStop} if its valid,
-        // otherwise get the last session currently running.
+        // A shortcut or plugin may have selected a different session while we were away.
         if (mActivity.getTermuxService() != null) {
             setCurrentSession(getCurrentStoredSessionOrLast());
             termuxSessionListNotifyUpdated();
@@ -96,10 +95,6 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
      * Should be called when mActivity.onStop() is called
      */
     public void onStop() {
-        // Store current session in shared preferences so that it can be restored later in
-        // {@link #onStart} if needed.
-        setCurrentStoredSession();
-
         // Release mBellSoundPool resources, specially to prevent exceptions like the following to be thrown
         // java.util.concurrent.TimeoutException: android.media.SoundPool.finalize() timed out after 10 seconds
         // Bell is not played in background anyways
@@ -142,13 +137,17 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         termuxSessionListNotifyUpdated();
     }
 
+    public void onServiceStopRequested() {
+        mActivity.finishActivityIfNotFinishing();
+    }
+
     @Override
     public void onSessionFinished(@NonNull TerminalSession finishedSession) {
         TermuxService service = mActivity.getTermuxService();
 
         if (service == null || service.wantsToStop()) {
             // The service wants to stop as soon as possible.
-            mActivity.finishActivityIfNotFinishing();
+            onServiceStopRequested();
             return;
         }
 
@@ -314,7 +313,9 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         if (session == null) return;
 
         if (mActivity.getTerminalView().attachSession(session)) {
-            // notify about switched session if not already displaying the session
+            // Save the selection when it changes. A late onStop() from an old or
+            // not-yet-bound activity must not overwrite the selected handle.
+            mActivity.getPreferences().setCurrentSession(session.mHandle);
             notifyOfSessionChange();
         }
 
@@ -420,14 +421,6 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         }
     }
 
-    public void setCurrentStoredSession() {
-        TerminalSession currentSession = mActivity.getCurrentSession();
-        if (currentSession != null)
-            mActivity.getPreferences().setCurrentSession(currentSession.mHandle);
-        else
-            mActivity.getPreferences().setCurrentSession(null);
-    }
-
     /** The current session as stored or the last one if that does not exist. */
     public TerminalSession getCurrentStoredSessionOrLast() {
         TerminalSession stored = getCurrentStoredSession();
@@ -473,6 +466,9 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         if (size == 0) {
             // There are no sessions to show, so finish the activity.
             mActivity.finishActivityIfNotFinishing();
+        } else if (service.getIndexOfSession(mActivity.getCurrentSession()) >= 0) {
+            // Only the row index changed when another session finished.
+            checkAndScrollToSession(mActivity.getCurrentSession());
         } else {
             if (index >= size) {
                 index = size - 1;

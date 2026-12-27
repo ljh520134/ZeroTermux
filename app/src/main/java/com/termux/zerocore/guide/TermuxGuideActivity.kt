@@ -57,6 +57,13 @@ class TermuxGuideActivity: BaseTitleActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A second launcher entry must not redirect to the singleTask terminal and
+        // clear the editor or settings screen that was on top of the existing task.
+        if (!isTaskRoot && intent.action == Intent.ACTION_MAIN &&
+            (intent.hasCategory(Intent.CATEGORY_LAUNCHER) || intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))) {
+            finish()
+            return
+        }
         android.util.Log.i(
             "ZT_NAV",
             "TermuxGuideActivity onCreate code=${getGuideCode()} jumpOther=${getGuideJumpOther()} isJumpGuide=${UserSetManage.get().getZTUserBean().isJumpGuide}"
@@ -73,6 +80,7 @@ class TermuxGuideActivity: BaseTitleActivity() {
             ACTIVITYS = null
             startActivity(Intent(this@TermuxGuideActivity, TermuxActivity::class.java))
             finish()
+            return
         }
         if (getGuideCode() == GUIDE_AGREEMENT) {
             // 第一次进入

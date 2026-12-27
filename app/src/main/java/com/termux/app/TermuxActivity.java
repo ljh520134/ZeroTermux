@@ -167,6 +167,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.cardview.widget.CardView;
+import androidx.core.content.ContextCompat;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentTransaction;
 import androidx.localbroadcastmanager.content.LocalBroadcastManager;
@@ -271,10 +272,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     Toast mLastToast;
 
     /**
-     * If between onResume() and onStop(). Note that only one session is in the foreground of the terminal view at the
+     * If between onStart() and onStop(). Note that only one session is in the foreground of the terminal view at the
      * time, so if the session causing a change is not in the foreground it should probably be treated as background.
      */
     private boolean mIsVisible;
+
+    /** The service connected after onStop(), before we could handle the launch intent. */
+    private boolean mSessionLaunchPending;
 
     /**
      * If onResume() was called after onCreate().
@@ -387,11 +391,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         try {
             // Start the {@link TermuxService} and make it run regardless of who is bound to it
             Intent serviceIntent = new Intent(this, TermuxService.class);
-            startService(serviceIntent);
+            ContextCompat.startForegroundService(this, serviceIntent);
 
-            // Attempt to bind to the service, this will call the {@link #onServiceConnected(ComponentName, IBinder)}
-            // callback if it succeeds.
-            if (!bindService(serviceIntent, this, 0))
+            // Keep the service bound for the lifetime of the task, including time spent
+            // stopped in the background. The started service also survives UI recreation.
+            if (!bindService(serviceIntent, this, BIND_AUTO_CREATE))
                 throw new RuntimeException("bindService() failed");
         } catch (Exception e) {
             Logger.logStackTraceWithMessage(LOG_TAG,"TermuxActivity failed to start TermuxService", e);
@@ -417,6 +421,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = true;
+
+        if (mSessionLaunchPending) {
+            mSessionLaunchPending = false;
+            handleSessionLaunch();
+        }
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStart();
@@ -489,8 +498,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         if (mTermuxService != null) {
-            // Do not leave service and session clients with references to activity.
-            mTermuxService.unsetTermuxTerminalSessionClient();
+            // A replacement activity may have already attached its own client.
+            if (mTermuxService.getTermuxTerminalSessionClient() == mTermuxTerminalSessionActivityClient)
+                mTermuxService.unsetTermuxTerminalSessionClient();
             mTermuxService = null;
         }
 
@@ -501,7 +511,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
         // ZeroTermux add {@
         onDestroyInit();
-        //  unregisterReceiver(mUsbReceiver);
 		// @}
     }
 
@@ -525,12 +534,25 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onServiceConnected");
 
         mTermuxService = ((TermuxService.LocalBinder) service).service;
+        if (mTermuxService.wantsToStop()) {
+            finishActivityIfNotFinishing();
+            return;
+        }
 
         setTermuxSessionsListView();
         // ZeroTermux add {@
         fragmentManager(0);
         locaBroadcast();
 		// @}
+        mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
+
+        // Home can arrive before bindService completes. Wait for a visible window to
+        // handle the launch, including bootstrap dialogs and shortcut requests.
+        mSessionLaunchPending = !mIsVisible;
+        if (!mSessionLaunchPending) handleSessionLaunch();
+    }
+
+    private void handleSessionLaunch() {
         final Intent intent = getIntent();
         setIntent(null);
 
@@ -539,26 +561,19 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             || (intent != null && intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false));
 
         if (mTermuxService.isTermuxSessionsEmpty()) {
-            if (mIsVisible) {
-                if (launchRepairMode) {
-                    // Repair mode: Android system shell only — skip Termux bootstrap and PREFIX setup.
-                    startRepairOrFailsafeSession(true);
-                } else {
-                    TermuxInstaller.setupBootstrapIfNeeded(TermuxActivity.this, () -> {
-                        if (mTermuxService == null) return; // Activity might have been destroyed.
-                        // ZeroTermux add {@
-                        initCommand();
-                        // @}
-                        try {
-                            mTermuxTerminalSessionActivityClient.addNewSession(launchFailsafe, null);
-                        } catch (WindowManager.BadTokenException e) {
-                            // Activity finished - ignore.
-                        }
-                    });
-                }
+            if (launchRepairMode) {
+                // Repair mode uses the Android shell without a Termux bootstrap.
+                startRepairOrFailsafeSession(true);
             } else {
-                // The service connected while not in foreground - just bail out.
-                finishActivityIfNotFinishing();
+                TermuxInstaller.setupBootstrapIfNeeded(this, () -> {
+                    if (mTermuxService == null || isFinishing()) return;
+                    initCommand();
+                    try {
+                        mTermuxTerminalSessionActivityClient.addNewSession(launchFailsafe, null);
+                    } catch (WindowManager.BadTokenException e) {
+                        // Activity finished - ignore.
+                    }
+                });
             }
         } else {
             // If termux was started from launcher "New session" shortcut and activity is recreated,
@@ -575,9 +590,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                 mTermuxTerminalSessionActivityClient.setCurrentSession(mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast());
             }
         }
-
-        // Update the {@link TerminalSession} and {@link TerminalEmulator} clients.
-        mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
     }
 
     @Override
@@ -606,7 +618,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (mIsInvalidState || mTermuxService == null || mTermuxTerminalSessionActivityClient == null)
+        if (mIsInvalidState || mSessionLaunchPending || mTermuxService == null || mTermuxTerminalSessionActivityClient == null)
             return;
         if (intent == null || !Intent.ACTION_RUN.equals(intent.getAction()))
             return;
@@ -677,30 +689,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onCreate();
-		// ZeroTermux add {@
-        if (mTermuxTerminalViewClient != null) {
-            mTermuxTerminalViewClient.setKeyUpDown(key -> {
-                ZTUserBean bean = UserSetManage.Companion.get().getZTUserBean();
-                if (bean.isResetVolume()) {
-                    return;
-                }
-                if (getDrawer().isOpened()) {
-                    getDrawer().smoothClose();
-                    return;
-                }
-                if (key == KeyEvent.KEYCODE_VOLUME_UP) {
-                    if (!bean.isResetVolume()) {
-                        getDrawer().smoothLeftOpen();
-                    }
-                    return;
-                }
-
-                if (key == KeyEvent.KEYCODE_VOLUME_DOWN) {
-                    openRightSideOrAiPanel();
-                }
-            });
-			// @}
-        }
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onCreate();
@@ -816,18 +804,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
 
-    @SuppressLint("RtlHardcoded")
     @Override
     public void onBackPressed() {
-        // ZeroTermux add {@
-       // if (getDrawer().isDrawerOpen(Gravity.LEFT)) {
-       //     getDrawer().closeDrawers();
-        if (getDrawer().isOpened()) {
+        if (getDrawer() != null && !getDrawer().isClosed()) {
             getDrawer().smoothClose();
-        } else {
+        } else if (mIsInvalidState) {
             finishActivityIfNotFinishing();
+        } else {
+            moveTaskToBack(true);
         }
-        // @}
     }
 
     public void finishActivityIfNotFinishing() {
@@ -1254,10 +1239,17 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_REQUEST_PERMISSIONS);
 
         registerReceiver(mTermuxActivityBroadcastReceiver, intentFilter);
+
+        IntentFilter usbFilter = new IntentFilter();
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        usbFilter.addAction(OTGManager.OTGManagerConstant.INSTANCE.getACTION_USB_PERMISSION());
+        registerReceiver(mUsbReceiver, usbFilter);
     }
 
     private void unregisterTermuxActivityBroadcastReceiver() {
         unregisterReceiver(mTermuxActivityBroadcastReceiver);
+        unregisterReceiver(mUsbReceiver);
     }
 
 	// ZeroTermux modify {@
@@ -1605,7 +1597,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     /** Volume-/drawer shortcuts when「还原音量+-键」is off (isResetVolume=false). */
-    public boolean shouldInterceptVolumeKeysForZeroTermux() {
+    private boolean shouldInterceptVolumeKeysForZeroTermux() {
         return !UserSetManage.Companion.get().getZTUserBean().isResetVolume();
     }
 
@@ -2284,33 +2276,41 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
     };
 
-    //监听菜单键
+    private static boolean isVolumeKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN;
+    }
+
+    private void handleDrawerKey(int keyCode, KeyEvent event) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN || event.getRepeatCount() != 0) return;
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            openRightSideOrAiPanel();
+        } else if (getDrawer().isOpened()) {
+            getDrawer().smoothClose();
+        } else {
+            getDrawer().smoothLeftOpen();
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        // Window mode changes can move focus away from the terminal or into a drawer child.
+        int keyCode = event.getKeyCode();
+        if (isVolumeKey(keyCode) && mSlidingConsumer != null && shouldInterceptVolumeKeysForZeroTermux()) {
+            handleDrawerKey(keyCode, event);
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        Log.i(TAG, "handleKey xxxxxxmain: ");
-        if ((keyCode == KeyEvent.KEYCODE_MENU)) {
-            if (getDrawer().isOpened()) {
-                getDrawer().smoothClose();
-            } else {
-                getDrawer().smoothLeftOpen();
-            }
+        if (keyCode == KeyEvent.KEYCODE_MENU) {
+            handleDrawerKey(keyCode, event);
             return false;
         }
-        ZTUserBean ztUserBean = UserSetManage.Companion.get().getZTUserBean();
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            if (!ztUserBean.isResetVolume() || MainActivity.isConnected()) {
-                openRightSideOrAiPanel();
-                return true;
-            }
-        } else if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-            if (!ztUserBean.isResetVolume() || MainActivity.isConnected()) {
-                if (getDrawer().isOpened()) {
-                    getDrawer().smoothClose();
-                } else {
-                    getDrawer().smoothLeftOpen();
-                }
-                return true;
-            }
+        if (isVolumeKey(keyCode) && MainActivity.isConnected()) {
+            handleDrawerKey(keyCode, event);
+            return true;
         }
         return super.onKeyDown(keyCode, event);
     }
@@ -2944,9 +2944,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             .setEdgeSize(SmartSwipe.dp2px(20, this))
             .as(SlidingConsumer.class);
         mSlidingConsumer.setRelativeMoveFactor(100);
-        SmartSwipe.wrap(this)
-            //add new consumer to this activity wrapper
-            .addConsumer(mSlidingConsumer).enableVertical();
+        // Only the left and right drawers exist. SmartSwipe remembers rejected vertical
+        // edge gestures at zero progress, blocking both horizontal open() calls.
+        SmartSwipe.wrap(this).addConsumer(mSlidingConsumer);
     }
 
     private void initListener() {
@@ -2979,24 +2979,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private void regMainViewKeyDown() {
         if (mMainActivity != null) {
             mMainActivity.setMainActivityOnKeyDown((keyCode, keyEvent) -> {
-                Log.i(TAG, "handleKey keyCode termux: " + keyCode);
-                ZTUserBean bean = UserSetManage.Companion.get().getZTUserBean();
-                if (bean.isResetVolume()) {
+                if (!shouldInterceptVolumeKeysForZeroTermux()) {
                     return false;
                 }
-                Log.i(TAG, "handleKey keyCode getDrawer().isOpened(): " + getDrawer().isOpened());
-                if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-                    openRightSideOrAiPanel();
-                } else if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-                    if (!bean.isResetVolume()) {
-                        if (getDrawer().isOpened()) {
-                            getDrawer().smoothClose();
-                        } else {
-                            getDrawer().smoothLeftOpen();
-                        }
-                    }
-                } else if (keyCode == KeyEvent.FLAG_KEEP_TOUCH_MODE) {
-                    finish();
+                if (isVolumeKey(keyCode)) {
+                    handleDrawerKey(keyCode, keyEvent);
+                } else if (keyCode == KeyEvent.KEYCODE_BACK) {
+                    onBackPressed();
                 }
                 return true;
             });
@@ -3156,11 +3145,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         scheduleApplyX11SystemInsets();
         ZtBeautifyUiEffects.syncBeautifyUiFromBean(this);
         // @}
-        IntentFilter filter = new IntentFilter();
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
-        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
-        filter.addAction(OTGManager.OTGManagerConstant.INSTANCE.getACTION_USB_PERMISSION());
-        registerReceiver(mUsbReceiver, filter);
     }
 
 	 // ZeroTermux add {@
@@ -3199,7 +3183,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             SingletonCommunicationUtils.getInstance().setSingletonCommunicationListener(null);
         }
         SingletonCommunicationUtils.isSingletonCommunicationListenerNull = true;
-        unregisterReceiver(mUsbReceiver);
         if (localBroadcastManager!= null) {
             localBroadcastManager.unregisterReceiver(localReceiver);
             localBroadcastManager.unregisterReceiver(messageReceiver);
